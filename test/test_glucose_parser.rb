@@ -40,6 +40,7 @@ class TestGlucoseParser < Minitest::Test
 
   def test_parse_current_glucose_known_vector
     parsed = Codec.parse_current_glucose(build_frame)
+    assert_equal :ct5,   parsed[:variant]
     assert_equal 0x0123, parsed[:glucose_id]
     assert_in_delta 1.45, parsed[:ib], 1e-9
     assert_in_delta 2.00, parsed[:iw], 1e-9
@@ -51,7 +52,40 @@ class TestGlucoseParser < Minitest::Test
     assert_equal 0, parsed[:status_code]
     assert_equal :no_error, parsed[:status_text]
     assert_equal [0xaa, 0xbb], parsed[:reserved]
+    assert_nil parsed[:battery_mv]
     assert parsed[:checksum_ok]
+  end
+
+  def test_parse_current_glucose_19_byte_voltage_variant
+    # 0x35 push_data with 4 electrode voltages (×6 mV) and 16-bit battery mV.
+    body = [
+      0x35, 0x07, 0x00,    # opcode + glucose_id LE = 7
+      0x00, 0x96,          # ib  = 150 / 100 = 1.50
+      0x00, 0xc8,          # iw  = 200 / 100 = 2.00
+      0x68, 0x32,          # temp = 104-40 + 50/100 = 64.50
+      0x40, 0x6c,          # trend=4, glucose = 0x06c = 108
+      0x00,                # status = no_error
+      0x70, 0x75, 0x80, 0x55,   # 4 electrode voltages (×6 mV)
+      0x0c, 0xe4                  # battery mV = 0x0ce4 = 3300
+    ]
+    frame = body + [body.sum & 0xff]
+    assert_equal 19, frame.length
+    parsed = Codec.parse_current_glucose(frame)
+    assert_equal :ct5_voltage, parsed[:variant]
+    assert_equal 7,    parsed[:glucose_id]
+    assert_equal 108,  parsed[:glucose_mgdl]
+    assert_equal 0x70 * 6, parsed[:be_voltage_mv]
+    assert_equal 0x75 * 6, parsed[:we_voltage_mv]
+    assert_equal 0x80 * 6, parsed[:re_voltage_mv]
+    assert_equal 0x55 * 6, parsed[:ce_voltage_mv]
+    assert_equal 3300,     parsed[:battery_mv]
+    assert parsed[:checksum_ok]
+  end
+
+  def test_parse_current_glucose_rejects_odd_lengths
+    assert_raises(ArgumentError) { Codec.parse_current_glucose(Array.new(14, 0)) }
+    assert_raises(ArgumentError) { Codec.parse_current_glucose(Array.new(17, 0)) }
+    assert_raises(ArgumentError) { Codec.parse_current_glucose(Array.new(20, 0)) }
   end
 
   def test_parse_detects_bad_checksum

@@ -18,7 +18,9 @@ options = {
   active:         false,
   show_all:       false,
   mtu:            247,
-  session_cipher: nil
+  session_cipher: nil,
+  send_check_id:  false,
+  random_b:       [0x00, 0x08, 0x08, 0x00]
 }
 
 OptionParser.new do |o|
@@ -37,6 +39,23 @@ OptionParser.new do |o|
   o.on("--all", "scan: print every advertising report, not just matches.") { options[:show_all] = true }
   o.on("--mtu N", Integer, "discover/passive: requested ATT MTU (default 247).") { |v| options[:mtu] = v }
   o.on("--session-cipher N", Integer, "passive: CT5 session cipher (0..255) for glucose decoding.") { |v| options[:session_cipher] = v }
+  o.on("--send-check-id", "passive: write `0x31 <random_b…>` to the CT5 write char after CCCD enable (SPEC §9.3).") { options[:send_check_id] = true }
+  o.on("--random-b A,B,C,D", Array, "passive: 4 bytes for check_id random_b (default 0,8,8,0).") do |v|
+    bytes = v.map { |x| Integer(x.strip, 0) & 0xff }
+    raise ArgumentError, "--random-b needs 4 bytes" unless bytes.length == 4
+    options[:random_b] = bytes
+  end
+  o.on("--bootstrap", "passive: run partial first-bind activation (0x01 → 0x03 → 0x30 → 0x3f) after CCCD enable, derive cipher, decrypt SSN response.") { options[:bootstrap] = true }
+  o.on("--send-check", "passive: after --bootstrap, send 0x05 CHECK to probe whether the sensor returns K/R-shaped calibration values.") { options[:send_check] = true }
+  o.on("--experimental-complete-activation K,R", Array,
+       "passive: SPEC §9.5 EXPERIMENTAL. After --bootstrap, send 0x38 SET_PARAMETERS(K,R) → 0x06 INIT → 0x0f LOW_POWER to unlock live glucose. State-mutating; opt-in only.") do |v|
+    raise ArgumentError, "expected K,R" unless v.length == 2
+    options[:experimental_complete_activation] = { k: Float(v[0]), r: Float(v[1]) }
+  end
+  o.on("--reconnect", "passive: after the link drops (listen_ended), re-scan and re-connect indefinitely. Sleeps 5s between attempts.") { options[:reconnect] = true }
+  o.on("--reconnect-delay SECONDS", Integer, "passive: seconds to sleep between reconnect attempts (default 5).") { |v| options[:reconnect_delay] = v }
+  o.on("--raw-udi UDI", String, "passive: extra raw UDI string for session material seed (optional).") { |v| options[:raw_udi] = v }
+  o.on("--state PATH", String, "passive: persist sensor secrets (cipher, random_b, …) to PATH (default: alongside --log with .state.json suffix).") { |v| options[:state_path] = v }
   o.on("-h", "--help") { puts o; exit 0 }
 end.parse!
 
@@ -166,20 +185,51 @@ when :passive
     store.session_cipher = options[:session_cipher]
   end
 
-  passive = CgmCollector::Passive.new(
-    hci_dev:     options[:adapter],
-    sensor_code: options[:sensor_code],
-    address:     options[:address],
-    logger:      logger,
-    store:       store,
-    client_mtu:  options[:mtu]
-  )
+  state_path = options[:state_path]
+  if state_path.nil? && options[:log_path]
+    state_path = options[:log_path].sub(/\.jsonl?$/, "") + ".state.json"
+  end
+  session_state = state_path ? CgmCollector::SessionState.new(state_path) : nil
 
   warn "passive collector on hci#{options[:adapter]} — target #{options[:sensor_code] || options[:address] || 'any Anytime*'}"
   warn "logging to #{options[:log_path] || 'stdout'}"
+  warn "secrets state file: #{state_path || '(none — use --log or --state to enable)'}"
+  warn "reconnect: #{options[:reconnect] ? "on (delay #{options[:reconnect_delay] || 5}s)" : 'off'}"
 
+  reconnect_delay = options[:reconnect_delay] || 5
+  iteration = 0
   begin
-    passive.run(scan_timeout: options[:timeout], listen_timeout: options[:listen_timeout])
+    loop do
+      iteration += 1
+      warn "iteration #{iteration} starting…"
+      attempt = CgmCollector::Passive.new(
+        hci_dev:        options[:adapter],
+        sensor_code:    options[:sensor_code],
+        address:        options[:address],
+        logger:         logger,
+        store:          store,
+        client_mtu:     options[:mtu],
+        send_check_id:  options[:send_check_id],
+        random_b:       options[:random_b],
+        bootstrap:                       options[:bootstrap] || false,
+        raw_udi:                         options[:raw_udi],
+        session_state:                   session_state,
+        send_check:                      options[:send_check] || false,
+        experimental_complete_activation: options[:experimental_complete_activation]
+      )
+      begin
+        attempt.run(scan_timeout: options[:timeout], listen_timeout: options[:listen_timeout])
+      rescue CgmCollector::L2cap::ConnectionError => e
+        warn "L2CAP connect failed: #{e.message}"
+        raise unless options[:reconnect]
+      rescue CgmCollector::Passive::NotFound, CgmCollector::Gatt::ProtocolError => e
+        warn "passive setup failed: #{e.class}: #{e.message}"
+        raise unless options[:reconnect]
+      end
+      break unless options[:reconnect]
+      warn "link ended; sleeping #{reconnect_delay}s before reconnect"
+      sleep reconnect_delay
+    end
   rescue CgmCollector::HciScan::PermissionDenied => e
     warn e.message; exit 2
   rescue CgmCollector::L2cap::ConnectionError => e

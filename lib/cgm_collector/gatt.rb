@@ -126,6 +126,14 @@ module CgmCollector
         raise ProtocolError, "write to handle 0x#{format('%04x', handle)} failed: #{err.inspect}"
       end
 
+      # Fire-and-forget Write Command (ATT op 0x52). Use for characteristics
+      # whose properties declare only WRITE_WITHOUT_RESPONSE — a Write Request
+      # to such a handle returns ATT error "Write Not Permitted".
+      def write_command(handle, value_bytes)
+        @bearer.send_pdu(Att.write_command(handle, value_bytes))
+        true
+      end
+
       def enable_notifications(cccd_handle)
         write_handle(cccd_handle, [0x01, 0x00])
       end

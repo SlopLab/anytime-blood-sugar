@@ -28,18 +28,34 @@ module CgmCollector
 
     def initialize(hci_dev: 1, sensor_code: nil, address: nil,
                    logger: Logger.new, store: nil,
-                   client_mtu: 247)
-      @hci_dev     = hci_dev
-      @sensor_code = sensor_code
-      @address     = address
-      @logger      = logger
-      @store       = store || Store.new(logger: logger)
-      @client_mtu  = client_mtu
-      @bearer      = nil
-      @gatt        = nil
-      @notify_handle = nil
-      @write_handle  = nil
-      @cccd_handle   = nil
+                   client_mtu: 247,
+                   send_check_id: false,
+                   random_b: [0x00, 0x08, 0x08, 0x00],
+                   bootstrap: false,
+                   raw_udi: nil,
+                   session_state: nil,
+                   send_check: false,
+                   experimental_complete_activation: nil)
+      @hci_dev        = hci_dev
+      @sensor_code    = sensor_code
+      @address        = address
+      @logger         = logger
+      @store          = store || Store.new(logger: logger)
+      @client_mtu     = client_mtu
+      @send_check_id  = send_check_id
+      @random_b       = random_b
+      @bootstrap      = bootstrap
+      @raw_udi        = raw_udi
+      @session_state  = session_state
+      @send_check     = send_check
+      @experimental_complete_activation = experimental_complete_activation
+      @bearer         = nil
+      @gatt           = nil
+      @notify_handle  = nil
+      @write_handle   = nil
+      @cccd_handle    = nil
+      @target_address = nil
+      @target_name    = nil
     end
 
     def run(scan_timeout: 30, listen_timeout: nil)
@@ -51,6 +67,8 @@ module CgmCollector
         return
       end
       @store.transition_to(:FOUND_SENSOR)
+      @target_address = report[:address]
+      @target_name    = report.dig(:ad, :name)
       @logger.emit(
         event:        "target_found",
         address:      report[:address],
@@ -217,6 +235,250 @@ module CgmCollector
       @store.transition_to(:SUBSCRIBING)
       @gatt.enable_notifications(cccd.handle)
       @logger.emit(event: "cccd_enable", handle: format("0x%04x", cccd.handle))
+
+      # Resume mode: if we already have a saved cipher from a prior session
+      # and no fresh bootstrap is requested, attach to the existing bound
+      # session without re-issuing INIT (which would reset sensor warmup).
+      if @store.session_cipher.nil? && @session_state&.cipher
+        @store.session_cipher = @session_state.cipher
+        @logger.emit(
+          event:           "cipher_loaded_from_state",
+          cipher:          format("0x%02x", @session_state.cipher),
+          source_state:    @session_state.path,
+          source_auth_id:  @session_state["auth_id"]
+        )
+      end
+
+      send_check_id_handshake if @send_check_id
+      run_partial_bootstrap if @bootstrap
+    end
+
+    # First-bind activation (partial). HACS reference: version → set_date →
+    # set_id (derives cipher from response) → query_ssn (decrypted with the
+    # derived cipher and logged for inspection). Stops before the
+    # set_parameters step, which requires K/R calibration values we don't
+    # have. The decrypted QUERY_SSN payload may surface those values.
+    def run_partial_bootstrap
+      session = CT5::Protocol.derive_session_material(
+        sensor_code: @sensor_code,
+        address:     @target_address,
+        name:        @target_name,
+        raw_udi:     @raw_udi
+      )
+      @logger.emit(
+        event:                 "bootstrap_session_material",
+        seed:                  session[:seed],
+        sha1:                  session[:sha1_hex],
+        device_communicate_id: session[:device_communicate_id],
+        auth_id:               session[:auth_id],
+        random_a:              session[:random_a],
+        random_b:              session[:random_b]
+      )
+      @session_state&.update(
+        sensor_code:           @sensor_code,
+        peer_bdaddr:           @target_address,
+        peer_name:             @target_name,
+        raw_udi:               @raw_udi,
+        seed:                  session[:seed],
+        sha1_hex:              session[:sha1_hex],
+        device_communicate_id: session[:device_communicate_id],
+        auth_id:               session[:auth_id],
+        random_a:              session[:random_a],
+        random_b:              session[:random_b]
+      )
+
+      # Step 1 — Transmitter Version (no checksum byte).
+      send_and_await(CT5::Protocol.build_version_request, 0x01, label: "version")
+
+      # Step 2 — Set Date (current time).
+      send_and_await(CT5::Protocol.build_set_date_request, 0x03, label: "set_date")
+
+      # Step 3 — Set ID (sends random_b + convolution; response carries cipher seed).
+      set_id_resp = send_and_await(
+        CT5::Protocol.build_set_id_request(session[:random_a], session[:random_b]),
+        0x30,
+        label: "set_id"
+      )
+      @session_state&.update(set_id_response_hex: set_id_resp[:value].map { |b| format("%02x", b) }.join)
+      cipher = CT5::Protocol.derive_cipher_from_set_id_response(set_id_resp[:value], session[:random_a])
+      if cipher.nil?
+        @logger.emit(event: "bootstrap_cipher_derivation_failed",
+                     reason: "0x30 response too short or checksum invalid")
+      else
+        @store.session_cipher = cipher
+        @logger.emit(event: "bootstrap_cipher_derived", cipher: format("0x%02x", cipher))
+        @session_state&.update(cipher: cipher, sensor_bound_to_us: true)
+      end
+
+      # Step 4 — Query SSN; decrypt with cipher and log everything.
+      ssn_resp = send_and_await(CT5::Protocol::QUERY_SSN_REQUEST, 0x3f, label: "query_ssn")
+      @session_state&.update(query_ssn_response_hex: ssn_resp[:value].map { |b| format("%02x", b) }.join)
+      if cipher
+        encrypted_payload = ssn_resp[:value][1..] || []
+        decrypted = CT5::Codec.forward(encrypted_payload, cipher)
+        ascii = decrypted.pack("C*").force_encoding("UTF-8")
+        plaintext_hex   = decrypted.map { |b| format("%02x", b) }.join
+        plaintext_ascii = ascii.scrub("?")
+        @logger.emit(
+          event:           "query_ssn_decrypted",
+          cipher:          format("0x%02x", cipher),
+          ciphertext_hex:  encrypted_payload.map { |b| format("%02x", b) }.join,
+          plaintext_hex:   plaintext_hex,
+          plaintext_ascii: plaintext_ascii
+        )
+        @session_state&.update(
+          query_ssn_plaintext_hex:   plaintext_hex,
+          query_ssn_plaintext_ascii: plaintext_ascii
+        )
+      end
+
+      # Optional Step 5 — diagnostic CHECK (0x05). HACS defines a parser but
+      # never sends this in its bootstrap path; we send it to probe whether
+      # the three response fields (field_a/b/c) look like the K/R calibration
+      # constants the user can't find on the packaging. Logs both plaintext
+      # and cipher-decoded interpretations so the data picks itself.
+      send_check_probe(cipher) if @send_check
+
+      # Optional experimental Steps 6/7/8 — SPEC §9.5 EXPERIMENTAL. Only fires
+      # when the user supplies explicit K/R via --experimental-complete-activation.
+      run_experimental_complete_activation(cipher, session[:auth_id]) if @experimental_complete_activation
+    rescue StandardError => e
+      @logger.emit(event: "bootstrap_failed", reason: "#{e.class}: #{e.message}")
+    end
+
+    # Sends SET_PARAMETERS → INIT → LOW_POWER to complete first-bind activation
+    # and unblock live glucose streaming. Each step's response is parsed and
+    # persisted to the state file. Bails on first failure rather than ploughing
+    # ahead with a half-configured sensor.
+    def run_experimental_complete_activation(cipher, auth_id)
+      if cipher.nil?
+        @logger.emit(event: "experimental_skipped", reason: "no cipher available")
+        return
+      end
+      k = @experimental_complete_activation[:k]
+      r = @experimental_complete_activation[:r]
+      @logger.emit(
+        event:   "experimental_complete_activation_begin",
+        k:       k,
+        r:       r,
+        auth_id: auth_id,
+        cipher:  format("0x%02x", cipher)
+      )
+
+      # Step 6: SET_PARAMETERS.
+      set_params_req = CT5::Protocol.experimental_build_set_parameters_request(
+        k: k, r: r, cipher: cipher, auth_id: auth_id
+      )
+      set_params_resp = send_and_await(set_params_req, 0x38, label: "set_parameters")
+      parsed = CT5::Protocol.parse_set_parameters_response(set_params_resp[:value], cipher)
+      @logger.emit(
+        event:                "set_parameters_response",
+        raw_hex:              set_params_resp[:value].map { |b| format("%02x", b) }.join,
+        parsed:               parsed
+      )
+      @session_state&.update(
+        set_parameters_request_k:        k,
+        set_parameters_request_r:        r,
+        set_parameters_response_hex:     set_params_resp[:value].map { |b| format("%02x", b) }.join,
+        set_parameters_response_parsed:  parsed
+      )
+      if parsed.nil?
+        @logger.emit(event: "experimental_halted", reason: "set_parameters response malformed")
+        return
+      end
+
+      # Step 7: INIT.
+      init_resp = send_and_await(CT5::Protocol.build_init_request, 0x06, label: "init")
+      @session_state&.update(
+        init_response_hex: init_resp[:value].map { |b| format("%02x", b) }.join
+      )
+
+      # Step 8: LOW_POWER. After this the sensor should begin pushing live
+      # glucose every ~3 min via 0x07 frames on the notify characteristic.
+      lp_resp = send_and_await(CT5::Protocol.build_low_power_request, 0x0f, label: "low_power")
+      @session_state&.update(
+        low_power_response_hex:           lp_resp[:value].map { |b| format("%02x", b) }.join,
+        experimental_activation_complete: true
+      )
+      @logger.emit(event: "experimental_complete_activation_done")
+    end
+
+    def send_check_probe(cipher)
+      check_resp = send_and_await(CT5::Protocol::CHECK_REQUEST, 0x05, label: "check")
+      frame = check_resp[:value]
+      frame_hex = frame.map { |b| format("%02x", b) }.join
+
+      plaintext = CT5::Protocol.parse_check_response(frame)
+
+      decoded_fields = nil
+      if cipher && frame.length >= 5
+        decoded_middle = CT5::Codec.forward(frame[3..-2], cipher)
+        rebuilt = frame[0..2] + decoded_middle + [frame[-1]]
+        decoded_fields = CT5::Protocol.parse_check_response(rebuilt)
+        decoded_fields = decoded_fields&.merge(rebuilt_hex: rebuilt.map { |b| format("%02x", b) }.join)
+      end
+
+      @logger.emit(
+        event:                "check_response",
+        raw_frame_hex:        frame_hex,
+        plaintext_parse:      plaintext && plaintext.reject { |k, _| k == :raw },
+        cipher_decoded_parse: decoded_fields && decoded_fields.reject { |k, _| k == :raw },
+        cipher_used:          cipher && format("0x%02x", cipher)
+      )
+
+      @session_state&.update(
+        check_response_hex:           frame_hex,
+        check_plaintext_field_a:      plaintext&.dig(:field_a),
+        check_plaintext_field_b:      plaintext&.dig(:field_b),
+        check_plaintext_field_c:      plaintext&.dig(:field_c),
+        check_cipher_decoded_field_a: decoded_fields&.dig(:field_a),
+        check_cipher_decoded_field_b: decoded_fields&.dig(:field_b),
+        check_cipher_decoded_field_c: decoded_fields&.dig(:field_c)
+      )
+    end
+
+    def send_and_await(payload, expected_opcode, label:, timeout: 10)
+      payload_bytes = payload.is_a?(String) ? payload.bytes : payload
+      @gatt.write_command(@write_handle, payload_bytes)
+      @logger.emit(
+        event:  "ct5_request_sent",
+        label:  label,
+        opcode: format("0x%02x", payload_bytes.first),
+        hex:    payload_bytes.map { |b| format("%02x", b) }.join
+      )
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+      loop do
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        raise "timeout awaiting opcode 0x#{format('%02x', expected_opcode)} for #{label}" if remaining <= 0
+        pdu = @bearer.recv_pdu(timeout: remaining)
+        raise "link dropped awaiting #{label}" if pdu.nil?
+        bytes = pdu.bytes
+        next unless bytes[0] == Att::OP_HANDLE_VALUE_NOTIF || bytes[0] == Att::OP_HANDLE_VALUE_IND
+        parsed = Att.parse_handle_value_notif(pdu)
+        @logger.emit(
+          event:    "raw_notify",
+          handle:   format("0x%04x", parsed[:handle]),
+          hex:      parsed[:value].map { |b| format("%02x", b) }.join
+        )
+        @bearer.send_pdu(Att.handle_value_confirmation) if bytes[0] == Att::OP_HANDLE_VALUE_IND
+        next unless parsed[:value].first == expected_opcode
+        return parsed
+      end
+    end
+
+    # SPEC §9.3 — sensor stays mute on the notify char until we initiate the
+    # CT5 handshake. The minimal kick is a `0x31 <random_b…>` frame written
+    # to the write characteristic. The sensor's response (success or
+    # not-bound failure) arrives as a notification we'll log via raw_notify.
+    def send_check_id_handshake
+      frame = CT5::Protocol.build_check_id(@random_b)
+      @gatt.write_command(@write_handle, frame)
+      @logger.emit(
+        event:    "check_id_sent",
+        handle:   format("0x%04x", @write_handle),
+        random_b: @random_b,
+        hex:      frame.map { |b| format("%02x", b) }.join
+      )
     end
 
     def listen(timeout: nil)
@@ -274,15 +536,17 @@ module CgmCollector
       end
 
       # SPEC §12.1: only frame[3..n-2] is obfuscated. Apply forward transform
-      # to recover the logical payload, then rebuild the 15-byte logical frame.
+      # to recover the logical payload, then rebuild the logical frame (15
+      # bytes for the legacy 0x07 variant, 19 bytes for the 0x35 push_data
+      # voltage variant).
       payload_region = frame_bytes[3..-2]
       decoded_payload = CT5::Codec.forward(payload_region, cipher)
       logical = frame_bytes[0..2] + decoded_payload + [frame_bytes[-1]]
 
-      unless logical.length == 15
+      unless logical.length == 15 || logical.length == 19
         @logger.emit(
           event:  "undecoded",
-          reason: "logical frame length #{logical.length} != 15",
+          reason: "logical frame length #{logical.length} not in {15,19}",
           hex:    hex(frame_bytes)
         )
         return
@@ -291,11 +555,6 @@ module CgmCollector
       parsed = CT5::Codec.parse_current_glucose(logical)
       @store.record_glucose(parsed)
 
-      # Wire-level checksum was already verified in `process_ct5_frame` before
-      # we got here, so `parsed[:checksum_ok]` (the logical-frame checksum) is
-      # informational only — see SPEC §12.1's "verify/recompute as appropriate".
-      # It will normally read false because the byte at logical[14] is the
-      # wire checksum, not a re-derived logical checksum.
       validity =
         if !CT5::Codec.plausible_glucose_mgdl?(parsed[:glucose_mgdl]) then "error"
         elsif parsed[:status_code] != 0                                then "sensor_error"
@@ -304,6 +563,7 @@ module CgmCollector
 
       @logger.emit(
         event:                "glucose",
+        variant:              parsed[:variant],
         glucose_id:           parsed[:glucose_id],
         glucose_mgdl:         parsed[:glucose_mgdl],
         glucose_mmol_l:       parsed[:glucose_mmol_l],
@@ -314,11 +574,28 @@ module CgmCollector
         ib:                   parsed[:ib],
         iw:                   parsed[:iw],
         temperature_c:        parsed[:temperature_c],
+        be_voltage_mv:        parsed[:be_voltage_mv],
+        we_voltage_mv:        parsed[:we_voltage_mv],
+        re_voltage_mv:        parsed[:re_voltage_mv],
+        ce_voltage_mv:        parsed[:ce_voltage_mv],
+        battery_mv:           parsed[:battery_mv],
         logical_checksum_ok:  parsed[:checksum_ok],
         wire_checksum_ok:     true,
         raw_frame_hex:        hex(frame_bytes),
         validity:             validity
       )
+
+      send_push_ack if @write_handle
+    end
+
+    # Ack the sensor's live push so it keeps streaming. Without this, some
+    # firmware variants stop after a few unacked sends. Fire-and-forget on
+    # the write characteristic; the sensor's echo arrives as 0x35 0x55 0xaa
+    # and is classified as :push_ack_response.
+    def send_push_ack
+      frame = CT5::Protocol.build_push_ack
+      @gatt.write_command(@write_handle, frame)
+      @logger.emit(event: "push_ack_sent", hex: hex(frame))
     end
 
     def hex(bytes)

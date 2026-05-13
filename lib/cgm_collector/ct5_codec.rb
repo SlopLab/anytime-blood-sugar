@@ -28,25 +28,28 @@ module CgmCollector
         bits.each_slice(8).map { |b| b.inject(0) { |acc, bit| (acc << 1) | bit } }
       end
 
-      # SPEC §12.2 forward transform. The left-to-right pass reads S[i+1]
-      # before mutating S[i], so the next-bit reference is the original.
+      # Forward transform (incoming ciphertext → plaintext, used on
+      # `frame[3..n-2]` of received CT5 frames). SPEC.md §12.2 had the
+      # bit-flip condition wrong (it said "if S[i+1] == 1"); the actual CT5
+      # algorithm flips when the next bit is 0. Verified against a known
+      # working third-party reference implementation.
       def forward(data, cipher)
         validate_cipher!(cipher)
         bits = data.flat_map { |b| byte_to_bits_msb(b ^ cipher) }
         (0..(bits.length - 2)).each do |i|
-          bits[i] = 1 - bits[i] if bits[i + 1] == 1
+          bits[i] = 1 - bits[i] if bits[i + 1] == 0
         end
         bits_to_bytes_msb(bits)
       end
 
-      # SPEC §12.3 reverse transform. The right-to-left pass reads S[i+1]
-      # after it has been mutated by the prior iteration — that propagating
-      # mutation is what undoes the forward transform.
+      # Reverse transform (outgoing plaintext → ciphertext, used on
+      # encrypted config payloads such as `0x38 set_parameters`). Inverse
+      # of `forward` with the same flip-when-next-is-0 condition.
       def reverse(data, cipher)
         validate_cipher!(cipher)
         bits = data.flat_map { |b| byte_to_bits_msb(b) }
         (bits.length - 2).downto(0) do |i|
-          bits[i] = 1 - bits[i] if bits[i + 1] == 1
+          bits[i] = 1 - bits[i] if bits[i + 1] == 0
         end
         bits_to_bytes_msb(bits).map { |b| b ^ cipher }
       end
@@ -81,16 +84,22 @@ module CgmCollector
 
       PLAUSIBLE_MGDL_RANGE = (40..400).freeze
 
+      # Parse a CT5 current-glucose logical frame. Supports both:
+      #   - 15-byte legacy variant (opcode 0x07 series, no voltage block)
+      #   - 19-byte "ct5_voltage" variant (opcode 0x35 push_data series,
+      #     adds 4 electrode-voltage bytes ×6 mV and a 16-bit battery mV).
       def parse_current_glucose(frame)
-        unless frame.is_a?(Array) && frame.length == 15
-          raise ArgumentError, "frame must be a 15-byte array (got #{frame.respond_to?(:length) ? frame.length : 'non-array'})"
+        unless frame.is_a?(Array) && (frame.length == 15 || frame.length == 19)
+          raise ArgumentError, "frame must be 15 or 19 bytes (got #{frame.respond_to?(:length) ? frame.length : 'non-array'})"
         end
         checksum_byte = frame.last
         computed_checksum = frame[0..-2].sum & 0xff
         glucose_mgdl = ((frame[9] & 0x0f) << 8) | frame[10]
         trend_code = (frame[9] >> 4) & 0x0f
         status_code = frame[11]
-        {
+
+        base = {
+          variant:        frame.length == 19 ? :ct5_voltage : :ct5,
           glucose_id:     frame[1] | (frame[2] << 8),
           ib:             ((frame[3] << 8) | frame[4]) / 100.0,
           iw:             ((frame[5] << 8) | frame[6]) / 100.0,
@@ -101,10 +110,21 @@ module CgmCollector
           glucose_mmol_l: glucose_mgdl / 18.0,
           status_code:    status_code,
           status_text:    STATUS_TEXT.fetch(status_code, :unknown),
-          reserved:       [frame[12], frame[13]],
           checksum_byte:  checksum_byte,
           checksum_ok:    checksum_byte == computed_checksum
         }
+
+        if frame.length == 19
+          base.merge(
+            be_voltage_mv: frame[12] * 6,
+            we_voltage_mv: frame[13] * 6,
+            re_voltage_mv: frame[14] * 6,
+            ce_voltage_mv: frame[15] * 6,
+            battery_mv:    (frame[16] << 8) | frame[17]
+          )
+        else
+          base.merge(reserved: [frame[12], frame[13]])
+        end
       end
 
       def plausible_glucose_mgdl?(mgdl)

@@ -155,6 +155,15 @@ class TestGattClient < Minitest::Test
     assert_equal expected, bearer.sent.first
   end
 
+  def test_write_command_is_fire_and_forget
+    bearer = MockBearer.new
+    client = Gatt::Client.new(bearer)
+    assert client.write_command(0x002d, [0x31, 0x00, 0x08, 0x08, 0x00, 0x71])
+    expected = Att.write_command(0x002d, [0x31, 0x00, 0x08, 0x08, 0x00, 0x71])
+    assert_equal 1, bearer.sent.length
+    assert_equal expected, bearer.sent.first
+  end
+
   def test_write_handle_raises_on_error_response
     bearer = MockBearer.new.queue([0x01, 0x12, 0x13, 0x00, Att::ERR_WRITE_NOT_PERMITTED])
     assert_raises(Gatt::ProtocolError) { Gatt::Client.new(bearer).write_handle(0x0013, [0x01, 0x00]) }

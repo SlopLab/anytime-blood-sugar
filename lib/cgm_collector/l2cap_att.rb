@@ -23,6 +23,7 @@ module CgmCollector
     OP_HANDLE_VALUE_NOTIF = 0x1b
     OP_HANDLE_VALUE_IND   = 0x1d
     OP_HANDLE_VALUE_CONF  = 0x1e
+    OP_WRITE_COMMAND      = 0x52   # Write Without Response (no Write Response expected)
 
     # Common SIG-assigned UUIDs.
     UUID_PRIMARY_SERVICE = 0x2800
@@ -83,6 +84,15 @@ module CgmCollector
       validate_handle!(handle)
       raise ArgumentError, "value_bytes must be an Array" unless value_bytes.is_a?(Array)
       ([OP_WRITE_REQ, handle & 0xff, (handle >> 8) & 0xff] + value_bytes).pack("C*")
+    end
+
+    # ATT Write Command (op 0x52) — fire-and-forget; no Write Response is
+    # returned by the peer. Required for characteristics whose properties
+    # declare WRITE_WITHOUT_RESPONSE (0x04) only.
+    def write_command(handle, value_bytes)
+      validate_handle!(handle)
+      raise ArgumentError, "value_bytes must be an Array" unless value_bytes.is_a?(Array)
+      ([OP_WRITE_COMMAND, handle & 0xff, (handle >> 8) & 0xff] + value_bytes).pack("C*")
     end
 
     def handle_value_confirmation

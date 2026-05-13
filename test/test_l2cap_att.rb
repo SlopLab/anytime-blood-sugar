@@ -54,6 +54,16 @@ class TestAtt < Minitest::Test
     assert_equal [0x12, 0x25, 0x00, 0x01, 0x00].pack("C*"), pdu
   end
 
+  def test_write_command_wire_format
+    pdu = Att.write_command(0x002d, [0x31, 0x00, 0x08, 0x08, 0x00, 0x71])
+    assert_equal [0x52, 0x2d, 0x00, 0x31, 0x00, 0x08, 0x08, 0x00, 0x71].pack("C*"), pdu
+  end
+
+  def test_write_command_validates
+    assert_raises(ArgumentError) { Att.write_command(0x10000, [0]) }
+    assert_raises(ArgumentError) { Att.write_command(0x0025, "not-an-array") }
+  end
+
   def test_encode_uuid_round_trip_16bit
     encoded = Att.encode_uuid(0x2902)
     assert_equal [0x02, 0x29], encoded
