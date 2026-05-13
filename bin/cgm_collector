@@ -1,0 +1,198 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+$LOAD_PATH.unshift File.expand_path("../lib", __dir__)
+
+require "cgm_collector"
+require "optparse"
+require "json"
+
+options = {
+  mode:           :scan,
+  adapter:        1,
+  sensor_code:    nil,
+  address:        nil,
+  timeout:        10,
+  listen_timeout: nil,
+  log_path:       nil,
+  active:         false,
+  show_all:       false,
+  mtu:            247,
+  session_cipher: nil
+}
+
+OptionParser.new do |o|
+  o.banner = "Usage: cgm_collector [options]"
+  o.on("--mode MODE", %i[scan discover passive query collect experimental],
+       "Operating mode (scan, discover, passive implemented).") { |v| options[:mode] = v.to_sym }
+  o.on("--adapter HCIN", String, "HCI device, e.g. hci1 (default 1).") do |v|
+    options[:adapter] = v.to_s.sub(/^hci/, "").to_i
+  end
+  o.on("--sensor-code CODE", String, "Sensor QR/manual code for exact-name matching.") { |v| options[:sensor_code] = v }
+  o.on("--address BDADDR", String, "BD address fallback match (XX:XX:XX:XX:XX:XX).") { |v| options[:address] = v }
+  o.on("--timeout SECONDS", Integer, "Scan duration / target wait in seconds (default 10).") { |v| options[:timeout] = v }
+  o.on("--listen-timeout SECONDS", Integer, "passive: stop after N seconds of no notifications (default: never).") { |v| options[:listen_timeout] = v }
+  o.on("--log PATH", String, "passive: append JSONL session log to PATH instead of stdout.") { |v| options[:log_path] = v }
+  o.on("--active", "Use active LE scan (sends SCAN_REQ); default is passive.") { options[:active] = true }
+  o.on("--all", "scan: print every advertising report, not just matches.") { options[:show_all] = true }
+  o.on("--mtu N", Integer, "discover/passive: requested ATT MTU (default 247).") { |v| options[:mtu] = v }
+  o.on("--session-cipher N", Integer, "passive: CT5 session cipher (0..255) for glucose decoding.") { |v| options[:session_cipher] = v }
+  o.on("-h", "--help") { puts o; exit 0 }
+end.parse!
+
+def emit_stdout(record)
+  puts JSON.generate(record)
+  $stdout.flush
+end
+
+def find_target(options)
+  found = nil
+  catch(:found) do
+    CgmCollector::HciScan.scan(
+      hci_dev:     options[:adapter],
+      timeout:     options[:timeout],
+      sensor_code: options[:sensor_code],
+      address:     options[:address],
+      active:      options[:active]
+    ) do |report, match|
+      next if match.nil?
+      found = { report: report, match: match }
+      throw :found
+    end
+  end
+  found
+end
+
+case options[:mode]
+when :scan
+  begin
+    CgmCollector::HciScan.scan(
+      hci_dev:     options[:adapter],
+      timeout:     options[:timeout],
+      sensor_code: options[:sensor_code],
+      address:     options[:address],
+      active:      options[:active]
+    ) do |report, match|
+      next if !options[:show_all] && match.nil?
+      emit_stdout(
+        t_unix_ns:    Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond),
+        event:        "advert",
+        address:      report[:address],
+        address_type: report[:address_type],
+        rssi:         report[:rssi],
+        name:         report.dig(:ad, :name),
+        uuids:        report.dig(:ad, :service_uuids),
+        mfg_data:     report.dig(:ad, :manufacturer_data)&.map { |a| a.map { |b| format("%02x", b) }.join },
+        match:        match
+      )
+    end
+  rescue CgmCollector::HciScan::PermissionDenied => e
+    warn e.message
+    exit 2
+  rescue Interrupt
+    warn "interrupted"
+    exit 130
+  end
+
+when :discover
+  warn "scanning for target on hci#{options[:adapter]} (timeout #{options[:timeout]}s)..."
+  target = nil
+  begin
+    target = find_target(options)
+  rescue CgmCollector::HciScan::PermissionDenied => e
+    warn e.message; exit 2
+  rescue Interrupt
+    warn "interrupted during scan"; exit 130
+  end
+
+  if target.nil?
+    warn "no matching device seen within #{options[:timeout]}s"
+    exit 3
+  end
+
+  report = target[:report]
+  addr_type = report[:address_type] == 0 ? CgmCollector::L2cap::BDADDR_LE_PUBLIC : CgmCollector::L2cap::BDADDR_LE_RANDOM
+  warn "found #{report[:address]} (#{report[:address_type] == 0 ? 'public' : 'random'}) — match=#{target[:match]}"
+  emit_stdout(event: "target_found", address: report[:address], address_type: report[:address_type], rssi: report[:rssi], name: report.dig(:ad, :name), match: target[:match])
+
+  bearer = CgmCollector::L2cap::AttBearer.new
+  begin
+    bearer.connect(peer_bdaddr: report[:address], peer_bdaddr_type: addr_type)
+    emit_stdout(event: "att_connected", address: report[:address])
+  rescue CgmCollector::L2cap::ConnectionError => e
+    warn "L2CAP connect failed: #{e.message}"; exit 4
+  end
+
+  client = CgmCollector::Gatt::Client.new(bearer)
+  begin
+    mtu = client.exchange_mtu(client_mtu: options[:mtu])
+    emit_stdout(event: "mtu", value: mtu)
+
+    services = client.discover_primary_services
+    services.each do |svc|
+      emit_stdout(event: "service", handle: svc.handle, end_handle: svc.end_handle, uuid: svc.uuid.to_s)
+      next unless svc.uuid.to_s.downcase == CgmCollector::HciScan::CT5_SERVICE_UUID.downcase
+      chars = client.discover_characteristics(svc)
+      chars.each do |c|
+        emit_stdout(
+          event:        "characteristic",
+          handle:       c.handle,
+          end_handle:   c.end_handle,
+          value_handle: c.value_handle,
+          properties:   format("0x%02x", c.properties),
+          uuid:         c.uuid.to_s
+        )
+        client.discover_descriptors(c).each do |d|
+          emit_stdout(event: "descriptor", handle: d.handle, uuid: d.uuid.to_s)
+        end
+      end
+    end
+    emit_stdout(event: "done")
+  rescue CgmCollector::Gatt::ProtocolError => e
+    warn "GATT error: #{e.message}"; exit 5
+  ensure
+    bearer.close
+  end
+
+when :passive
+  logger = if options[:log_path]
+             CgmCollector::Logger.to_file(options[:log_path])
+           else
+             CgmCollector::Logger.new(io: $stdout)
+           end
+  store = CgmCollector::Store.new(logger: logger)
+  if options[:session_cipher]
+    raise ArgumentError, "session-cipher out of range" unless (0..255).cover?(options[:session_cipher])
+    store.session_cipher = options[:session_cipher]
+  end
+
+  passive = CgmCollector::Passive.new(
+    hci_dev:     options[:adapter],
+    sensor_code: options[:sensor_code],
+    address:     options[:address],
+    logger:      logger,
+    store:       store,
+    client_mtu:  options[:mtu]
+  )
+
+  warn "passive collector on hci#{options[:adapter]} — target #{options[:sensor_code] || options[:address] || 'any Anytime*'}"
+  warn "logging to #{options[:log_path] || 'stdout'}"
+
+  begin
+    passive.run(scan_timeout: options[:timeout], listen_timeout: options[:listen_timeout])
+  rescue CgmCollector::HciScan::PermissionDenied => e
+    warn e.message; exit 2
+  rescue CgmCollector::L2cap::ConnectionError => e
+    warn "L2CAP connect failed: #{e.message}"; exit 4
+  rescue CgmCollector::Passive::NotFound, CgmCollector::Gatt::ProtocolError => e
+    warn "passive setup failed: #{e.class}: #{e.message}"; exit 5
+  rescue Interrupt
+    warn "interrupted"
+  ensure
+    logger.close
+  end
+
+else
+  warn "cgm_collector: mode `#{options[:mode]}` is not implemented yet (SPEC.md §17)."
+  exit 1
+end

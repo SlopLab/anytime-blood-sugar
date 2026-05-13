@@ -1,0 +1,61 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Single-purpose diagnostic: attach an L2CAP ATT bearer to an LE connection
+# that was already established by something else (e.g. bluetoothctl). If the
+# kernel allows the attach, MTU exchange + primary service discovery should
+# complete cleanly; the output tells us whether our L2CAP code can ride on
+# top of a mgmt-initiated link.
+
+$LOAD_PATH.unshift File.expand_path("../lib", __dir__)
+require "cgm_collector"
+
+PEER_ADDR  = ARGV[0] || "C7:EF:F0:82:1A:65"
+LOCAL_ADDR = ARGV[1] || "18:1D:EA:8A:F0:E7"   # hci0 (Intel), known public
+LOCAL_TYPE_STR = ARGV[2] || "public"
+
+local_type = LOCAL_TYPE_STR == "random" ?
+              CgmCollector::L2cap::BDADDR_LE_RANDOM :
+              CgmCollector::L2cap::BDADDR_LE_PUBLIC
+
+warn "[test_attach] peer=#{PEER_ADDR} (random) local=#{LOCAL_ADDR} type=#{LOCAL_TYPE_STR}"
+local_addr = LOCAL_ADDR
+
+bearer = CgmCollector::L2cap::AttBearer.new
+begin
+  warn "[test_attach] opening L2CAP socket and calling connect()..."
+  bearer.connect(
+    peer_bdaddr:       PEER_ADDR,
+    peer_bdaddr_type:  CgmCollector::L2cap::BDADDR_LE_RANDOM,
+    local_bdaddr:      local_addr,
+    local_bdaddr_type: local_type
+  )
+  warn "[test_attach] connect() returned — L2CAP attached"
+rescue CgmCollector::L2cap::ConnectionError, Errno::ECONNREFUSED, Errno::EBUSY => e
+  warn "[test_attach] L2CAP connect FAILED: #{e.class}: #{e.message}"
+  exit 1
+end
+
+client = CgmCollector::Gatt::Client.new(bearer)
+begin
+  mtu = client.exchange_mtu(client_mtu: 247)
+  warn "[test_attach] MTU negotiated: #{mtu}"
+
+  services = client.discover_primary_services
+  warn "[test_attach] services discovered: #{services.length}"
+  services.each do |svc|
+    warn "  handle=0x#{format('%04x', svc.handle)} end=0x#{format('%04x', svc.end_handle)} uuid=#{svc.uuid}"
+  end
+
+  ct5 = services.find { |s| s.uuid.to_s.downcase == CgmCollector::HciScan::CT5_SERVICE_UUID.downcase }
+  if ct5
+    warn "[test_attach] CT5 service found — discovering characteristics"
+    client.discover_characteristics(ct5).each do |c|
+      warn "  char handle=0x#{format('%04x', c.handle)} val=0x#{format('%04x', c.value_handle)} props=0x#{format('%02x', c.properties)} uuid=#{c.uuid}"
+    end
+  end
+rescue CgmCollector::Gatt::ProtocolError => e
+  warn "[test_attach] GATT error: #{e.message}"
+ensure
+  bearer.close
+end

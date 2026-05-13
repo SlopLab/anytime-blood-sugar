@@ -1,7 +1,7 @@
 # Clean-Room Specification: Yuwell Anytime 5 / CT5 Local BLE Collector
 
-Version: 0.1  
-Date: 2026-05-11  
+Version: 0.2  
+Date: 2026-05-13  
 Status: Draft / implementation specification  
 Scope: local receiver/collector for a personally owned Yuwell Anytime 5 / CT5 continuous glucose sensor
 
@@ -88,33 +88,42 @@ nRF52840 dongle A: passive BLE sniffer
 nRF52840 dongle B: BLE HCI controller for Linux host
 ```
 
+Implementation language:
+
+```text
+Ruby (>= 3.2)
+```
+
 Final collector dependency policy:
 
-- Do not depend on external BLE client libraries.
-- Use Linux Bluetooth sockets and standard system interfaces.
-- Standard C library is acceptable.
+- Do not depend on external BLE client gems or libraries (no `ruby-dbus` BlueZ wrappers, no third-party GATT clients).
+- Use Linux Bluetooth sockets and standard system interfaces — open `AF_BLUETOOTH` sockets with `BTPROTO_HCI` and `BTPROTO_L2CAP` via Ruby's stdlib `Socket`, packing the platform sockaddrs (`sockaddr_hci`, `sockaddr_l2`) directly with `String#pack`.
+- Ruby standard library is acceptable (`socket`, `json`, `logger`, `minitest`, `optparse`, `fileutils`, etc.).
 - BlueZ kernel/userspace support is acceptable as the platform Bluetooth stack.
 - `btmon`, Wireshark, and Nordic sniffer tooling may be used during analysis and testing, but are not required by the final collector.
 
 Suggested source layout:
 
 ```text
-src/
-  main.c
-  hci_scan.c
-  hci_scan.h
-  l2cap_att.c
-  l2cap_att.h
-  gatt.c
-  gatt.h
-  ct5_protocol.c
-  ct5_protocol.h
-  ct5_codec.c
-  ct5_codec.h
-  store.c
-  store.h
-  log.c
-  log.h
+bin/
+  cgm_collector
+lib/
+  cgm_collector.rb
+  cgm_collector/
+    hci_scan.rb
+    l2cap_att.rb
+    gatt.rb
+    ct5_protocol.rb
+    ct5_codec.rb
+    store.rb
+    log.rb
+test/
+  test_checksum.rb
+  test_ct5_codec.rb
+  test_ct5_protocol.rb
+  test_glucose_parser.rb
+  test_state_machine.rb
+Rakefile
 ```
 
 ---
