@@ -13,10 +13,11 @@ Changes since 0.2:
 - §10 disambiguates opcode `0x35`: bare 4-byte form is push-ack echo; longer form is live glucose push.
 - §13 adds the 19-byte "ct5_voltage" current-glucose variant carrying electrode voltages and battery mV.
 - §13.6 documents that the CHECK response (opcode `0x05`) at bytes `[11..14]` carries the sensor's currently programmed K and R calibration values — the missing input for SET_PARAMETERS (`0x38`) on "calibration-free" units.
-- §15 documents the ~9-minute application-layer disconnect cycle observed on bound reconnects and a session-state resume strategy.
-- §16.5 documents the JSON session-state file used to persist secrets crash-safely.
+- §15.1 documents the connect-per-burst reconnect strategy: send `0x0f low_power` after each push, accept the sensor's clean disconnect, reconnect on next advertisement. Replaces the v0.2 "stay-connected and fight the timeout" approach.
+- §16.5 documents the central per-sensor JSON state-file registry under `$XDG_STATE_HOME/cgm_collector/sensors/<code>.json`.
 - §17 lists the realized CLI surface, including `--bootstrap`, `--send-check`, `--experimental-complete-activation`, `--state`, `--reconnect`.
-- §20 closes the previously open session-material questions and records new operational unknowns.
+- Appendix A (new) records APK static-inspection findings: the official-app class taxonomy (CT2…CT5 / Agreement A…D), protocol commands surfaced in DEX strings (including `magnetic_request`, `BSN check`, `fastPullGlucose`), and the BLE service UUIDs.
+- §20 closes the previously open session-material and 9-min-drop questions and records new operational unknowns.
 
 ---
 
@@ -962,19 +963,32 @@ likely assumes an uninterrupted warm-up.
 
 ### 15.1 Reconnect strategy
 
-Empirically observed: on a sensor already activated (post §9.6) the BLE link drops on a ~9-minute cycle regardless of application-layer traffic, even when the host is correctly acking pushes. The root cause is unknown — see §20. Implementations need an auto-reconnect strategy that does **not** reset warm-up.
+The Yuwell CT5 is designed for **connect-per-burst, not stay-connected**. Reference-app analysis confirms the expected per-push protocol cycle is:
+
+```text
+sensor → host:  0x35 push_data (glucose, 19 bytes)
+host   → sensor: 0x35 push_ack (35 55 aa 34)
+host   → sensor: 0x0f low_power request (0f 55 aa 0e)
+sensor → host:  0x0f low_power response
+sensor disconnects (or host disconnects after the low_power response)
+host waits for next connectable advertisement (~3 min)
+host reconnects → next push
+```
+
+If the host omits the `0x0f low_power` write after a push, the sensor times the link out after ~2 push cycles (an empirically observed ~9-minute cycle) on the assumption the client is misbehaving. Sending `low_power` makes the sensor drop the link cleanly, and the next push is then picked up on the next reconnect — no missed samples.
 
 Re-issuing the full §9.6 chain on every reconnect is unsafe because step 6 (`0x06 init`) restarts the warm-up timer. The reconnect strategy shall:
 
-1. Persist `auth_id`, `random_b`, and the most recent `cipher` to a session-state file (§16.5) during initial activation.
+1. Persist `auth_id`, `random_b`, and the most recent `cipher` to a per-sensor state file (§16.5) during initial activation.
 2. On reconnect, scan → connect → discover → CCCD-enable, then load the persisted `cipher` into the decoder without re-running set-id or set-parameters.
-3. Send a small amount of traffic on the write characteristic to satisfy BLE-layer keepalive (the unanswered `0x01` version request is sufficient in practice; the sensor ignores it on a re-bound connection but the write itself counts).
-4. Listen for pushes. Decode using the loaded cipher. Send `push_ack` after each.
-5. When `listen_ended` (link drop), sleep briefly and repeat from step 2.
+3. Send a small amount of traffic on the write characteristic so the link does not idle past the kernel/sensor keepalive threshold while waiting for a push (an unanswered `0x01` version request is the simplest and works in practice — the sensor silently ignores it on a re-bound connection but the write itself counts as activity).
+4. Listen for the push. Decode using the loaded cipher.
+5. On each received push, write `push_ack` then `low_power`. The sensor will subsequently close the link; the reconnect loop picks up the next advertisement automatically.
+6. Sleep briefly and repeat from step 2.
 
-This approach has been verified to decode `0x35` pushes immediately on reconnect (`glucose_id` increments visibly across reconnect gaps). The sensor's pushing state survives the BLE drop on its side.
+Verified outcome on the sensor under development: every push is captured (no missed `glucose_id`s once the LOW_POWER-after-push behavior is in place); `glucose_id` increments by exactly 1 between successive `glucose` log events.
 
-A proper reconnect-auth flow (lighter than full first-bind, but actively re-establishing the cipher rather than reusing the prior one) appears to exist in the reference app but has not yet been independently characterized — see §20.
+The "lighter reconnect-auth" flow that some sensors expect (re-establish a cipher without re-running set-parameters/init) is *not* needed for the Anytime 5 / CT5 — the sensor accepts the previously-derived cipher across BLE disconnects as long as the same `auth_id` binds it.
 
 ---
 
@@ -1051,7 +1065,21 @@ The implementation shall preserve raw frames even when decoding succeeds. This p
 
 ### 16.5 Session-state file
 
-The collector shall persist long-lived session secrets to a per-sensor JSON file so that activation work is not lost on crash or restart. The file shall be updated incrementally at every significant protocol milestone (after each successful step of §9.6) and shall be written atomically (write-to-temp + rename).
+The collector shall persist long-lived session secrets to a **central per-sensor JSON file** so that activation work is not lost on crash or restart, *and* so that the operator does not have to track which capture-log a sensor's secrets live in. The file shall be updated incrementally at every significant protocol milestone (after each successful step of §9.6) and shall be written atomically (write-to-temp + rename).
+
+Central registry layout (XDG Base Directory Specification):
+
+```text
+${XDG_STATE_HOME:-~/.local/state}/cgm_collector/sensors/<sensor_code>.json
+```
+
+One file per sensor. Listing the registry directory enumerates every sensor the host has ever bound to. The collector resolves the state-file path in this priority order:
+
+1. Explicit `--state PATH` (operator override).
+2. Central registry path derived from `--sensor-code <CODE>`.
+3. Legacy fallback: sibling of `--log PATH` with `.state.json` suffix.
+
+`sensor_code` is filename-derived, so the registry rejects anything that is not `[A-Za-z0-9_-]+`. This is enforced at registry-lookup time and prevents path traversal via malicious sensor codes.
 
 Required schema:
 
@@ -1158,24 +1186,28 @@ no glucose display unless decoder state is valid
 state file is auto-derived from --log if not specified (suffix .state.json)
 ```
 
-Recommended invocations:
+Recommended invocations (state file is auto-resolved from `--sensor-code` via the §16.5 registry — no `--state` flag needed):
 
 ```text
 # 1) Initial scan to find the sensor
 cgm_collector --mode scan --adapter hci1 --sensor-code B25362010815
 
-# 2) Activate a freshly-inserted sensor (writes state.json with cipher + auth_id)
+# 2) Activate a freshly-inserted sensor (writes state.json into the central registry)
 cgm_collector --mode passive --adapter hci1 --sensor-code B25362010815 \
               --log captures/session_NNN.jsonl \
               --bootstrap --send-check \
               --experimental-complete-activation 4.16,4.16
 
-# 3) Reconnect to a sensor that's already activated (resume mode)
+# 3) Reconnect to an already-activated sensor (state auto-loads from the registry)
 cgm_collector --mode passive --adapter hci1 --sensor-code B25362010815 \
               --log captures/session_NNN+1.jsonl \
-              --state captures/session_NNN.state.json \
               --bootstrap \                  # used purely as keepalive; sensor ignores it
               --reconnect
+
+# Migration: if you have an existing state file from a previous workflow
+mkdir -p ~/.local/state/cgm_collector/sensors
+cp captures/session_022.state.json \
+   ~/.local/state/cgm_collector/sensors/B25362010815.json
 ```
 
 ---
@@ -1306,19 +1338,21 @@ The collector is glucose-display acceptable only when:
 | Whether address rotates | The observed sensor uses a stable random-static address (top two bits `11`); does not rotate |
 | Codec bit-flip condition (§12) | `S[i+1] == 0`, not `== 1`. SPEC v0.2 had it inverted |
 | K/R for "calibration-free" packaging | §13.6 — derived from CHECK response bytes [11..14] |
+| ~9-min link drop on bound reconnect | §15.1 — sensor closes the link if `0x0f low_power` is not sent after each push. With LOW_POWER-after-push in place, the sensor disconnects cleanly per push cycle and the next advertisement is awaited |
 
 ### 20.2 Still open
 
 | Issue | What's needed |
 |---|---|
-| Exact history record layout | Issue `0x37` history-pull on a populated sensor and decode response |
-| Battery mV scaling for the 19-byte glucose variant | HACS treats `[16..17]` as raw u16 BE mV, yielding ~1.58 V — implausible. Need either a calibration vector or vendor spec |
-| ~9-min link drop on bound reconnect | btmon traces correlated to HCI/L2CAP state to find the disconnect actor (sensor / kernel / adapter) |
-| Lighter "reconnect auth" flow than full first-bind | Capture an official-app session showing what it sends on reconnect; characterize the alternate auth that does not reset warm-up |
-| Full layout of the CHECK response (§13.6) | Most bytes outside [11..14] are unidentified; useful for sensor diagnostics |
-| Layout of pull responses (`0x36 fast_pull`, `0x37 history`) | Request both and compare against `0x35 push_data` |
+| Exact history record layout | Issue `0x37` history-pull on a populated sensor and decode response. Be alert for the FIN/continuation flag (§A.6) |
+| Battery mV scaling for the 19-byte glucose variant | HACS treats `[16..17]` as raw u16 BE mV, yielding ~1.58 V — implausible. `raw × 2` hypothesis fits a 3 V coin cell; needs decay-over-time validation |
+| Opcode for `magnetic_request` / `magnetic_response` (§A.3) | Capture the official app under a magnet trigger; identify the byte before `55 aa <sum>` |
+| Whether SET_PARAMETERS carries `warmup_time` and `life_time` fields beyond the 12-byte plaintext (§A.4) | Compare official-app SET_PARAMETERS captures byte-for-byte against §9.6's 12-byte layout. May require a longer plaintext |
+| Full layout of the CHECK response (§13.6) | Most bytes outside [11..14] are unidentified; useful for sensor diagnostics (firmware version, runtime counters) |
+| Layout of `0x36 fast_pull` and `0x37 history` responses | Request via `fastPullGlucose(start_id, end_id)` and compare against `0x35 push_data`; both may share the same per-record codec |
 | Whether `0x09 calibration` is meaningful on a "calibration-free" unit | Test only on a sensor scheduled for disposal — high risk of bricking |
-| Real-world warmup duration uninterrupted by reconnect | Run a single uninterrupted bound session and measure time-to-`status=0` |
+| Real-world warmup duration uninterrupted by reconnect | Run a single uninterrupted bound session and measure time-to-`status=0`. Note that §9.6's INIT may reset this; HACS sets `init_end_date = bind_date + 1h` so 60 min is the vendor expectation |
+| Whether the `0x1F` sub-threshold glucose floor is a true sentinel (§13.4) | Vary the test medium (honey concentration) and see whether the readings escape 31 mg/dL once `Iw` rises above some threshold |
 
 ---
 
@@ -1397,3 +1431,135 @@ Confirm abnormal readings with an approved meter. Do not use for treatment decis
 ```
 
 The warning may be shortened for compact displays, but the program must retain a clear non-medical-use indicator.
+
+---
+
+## Appendix A: APK Static Inspection Findings (Informational)
+
+Behavioral findings extracted from a strings-level static inspection of `安耐糖_3.8.9.0_apkcombo.com.apk` (the artifact recorded in §1). No vendor source code is reproduced here; this appendix records only public-shape observations (class taxonomy, method/field identifiers, BLE UUIDs) that inform the protocol model in §6–§16. Per §2 these findings may seed this specification but may not be copied into the implementation.
+
+### A.1 Sensor family and protocol agreements
+
+The Yuwell app supports a family of CGM sensors:
+
+```text
+CT2, CT2_5, CT3, CT3_YUWELL, CT3_ULTRASONIC, CT4, CT5
+```
+
+Each maps to one of four protocol "agreements":
+
+```text
+CGMAgreementA, CGMAgreementB, CGMAgreementC, CGMAgreementD
+```
+
+The app's class taxonomy organizes each variant into the following roles:
+
+```text
+device/impl/CGMDevice<NAME>           — device identity / shape
+device/sender/impl/CGMDeviceSender<NAME>   — outbound writes
+device/handler/impl/CGMDeviceHandler<NAME> — inbound dispatch
+device/callback/impl/CGMCallback<NAME>     — event surface
+agreement/sender/impl/CGMDataSenderAgreement<A|B|C|D>
+agreement/handler/impl/CGMDataHandlerAgreement<A|B|C|D>
+```
+
+The CT5 helper class `com/yuwell/cgm/utils/ProtocolToolsHolder_CT5` further hosts inner classes `BroadData` (advertisement parsing) and `Verify_CT5` (verification logic). The exact agreement letter for CT5 is not surfaced as a string; this specification covers the CT5 wire behavior empirically without locking the agreement label.
+
+### A.2 Confirmed command catalog
+
+DEX identifier names confirm the following protocol commands (paired with the opcodes documented in §9 / §10 where known):
+
+| Identifier in DEX | Documented opcode | Section |
+|---|---:|---|
+| `transmitterVersionRequest_CT5`, `getTransmitterVersionResponse_CT5` | `0x01` | §9.1, §9.6 |
+| `setDateRequest_CT5` / `setDate_response` | `0x03` | §9.1, §9.6 |
+| `handleCheckBSN`, `getBSNReadResult`, `onBSNRead`, `CT5BSNUtils` | `0x02` | §10 |
+| `check_request` (CHECK) | `0x05` | §9.1, §13.6 |
+| `initRequest`, `sendInitRequest` | `0x06` | §9.1, §9.6 |
+| `lowPowerRequest`, `sendLowPowerRequest`, `onLowPowerResponse` | `0x0f` | §9.1, §9.6, §15.1 |
+| `setIDRequest_CT5` / `onSetIDResponse` | `0x30` | §9.6 |
+| `checkIDRequest_CT5` / `onCheckIDResponse` | `0x31` | §9.3 |
+| `push_ack`, `handlePushData` | `0x35` (overloaded) | §9.1, §10, §13.1 |
+| `fastPullGlucose`, `handleFastPullData`, `onFastPullEnd`, `fastPullEndId` | `0x36` / `0x37` | §10, §14 |
+| `setParametersRequest_CT5` / `setParametersResponse_CT5` | `0x38` | §9.6 |
+| `querySSNRequest_CT5` / `querySSN_original_response` / `querySSNResponse_CT5` | `0x3f` | §9.6 |
+
+`querySSN_original_response` vs `querySSNResponse_CT5` confirms a two-stage response handling: the original (encrypted) response is preserved alongside the post-codec plaintext, consistent with §12.4 and §16.4.
+
+### A.3 Newly discovered command: `magnetic_request` / `magnetic_response`
+
+The app implements a `magnetic_request` / `magnetic_response` pair that is not part of the first-bind activation chain documented in §9.6. Related identifiers:
+
+```text
+magnetic_request, magneticRequest
+magnetic_response, magneticResponse
+getSwitchMagneticState, setSwitchMagneticState, switchMagneticState
+```
+
+`switchMagneticState` is a byte-sized field already present in the SET_PARAMETERS plaintext payload (§9.6, default `0x55`). The standalone `magnetic_request` likely queries the sensor's current magnetic-induction state at runtime, separate from changing it via SET_PARAMETERS. The opcode is not yet identified; capture of the official app under a magnet trigger would resolve it.
+
+### A.4 SET_PARAMETERS payload is broader than the 12-byte set documented
+
+The app exposes additional parameter getters/setters that imply SET_PARAMETERS (or a sibling command) carries fields beyond the 12-byte plaintext layout in §9.6:
+
+```text
+warmup_time         (configurable warm-up duration)
+life_time           (configurable sensor lifetime; see also bd_did_life_time)
+diabeticType        (setDiabeticType, getDiabeticType)
+switchMagneticState (default 0x55)
+interval_t, cycle   (already in §9.6's 12-byte payload)
+sample_interval     (an app-side default of 5 minutes is seen in JSON config)
+```
+
+Our current 12-byte SET_PARAMETERS plaintext (§9.6) is sufficient for first-bind activation on the observed Anytime 5 sensor. A longer payload or a separate command may exist to program `warmup_time` / `life_time`; this remains an open issue (§20.2).
+
+### A.5 Sensor identity decomposition
+
+The app uses a `SensorMarketAndLifeCode` concept that decomposes a sensor's printed/QR code into two parts:
+
+```text
+SensorMarket  — likely region / SKU / market identifier
+LifeCode      — sensor-instance identifier used in setLifeCode() across
+                CGMManager / CGMControl / CGMDevice / Transmitter
+```
+
+The `--sensor-code` we accept today combines both into one string for SHA1 seeding (§11.1). The SHA1 derivation produces the same `auth_id` regardless of whether `sensor_code` is "market+lifecode" or just "lifecode", because we feed the user-supplied string verbatim into the seed — so this conflation has no practical impact on first-bind. It does however suggest future improvements (e.g. better error messages when a user enters only the LifeCode without the market prefix).
+
+### A.6 Multi-fragment messages (`appendFinAndOpCode`)
+
+The app has a method `appendFinAndOpCode`, suggesting some response frames may carry a FIN-style continuation bit alongside the opcode. We have not observed multi-fragment frames in the current collector (all decoded frames fit in a single 15- or 19-byte payload), but it is plausible for larger responses such as history pulls (`0x37`). Implementations of §14 history support should expect to handle a possible continuation flag in the frame header.
+
+### A.7 BLE service UUIDs surfaced in DEX
+
+The full set of BLE UUIDs the app uses against this sensor family:
+
+```text
+00001000-1212-efde-1523-785feabcd123   CT5 primary service (§6)
+00001001-1212-efde-1523-785feabcd123     notify characteristic (§6)
+00001002-1212-efde-1523-785feabcd123     write characteristic  (§6)
+
+6E400001-B5A3-F393-E0A9-E50E24DCCA9E   Nordic UART service (DFU/firmware update; informational)
+6E400002-B5A3-F393-E0A9-E50E24DCCA9E     NUS TX
+6E400003-B5A3-F393-E0A9-E50E24DCCA9E     NUS RX
+```
+
+The Nordic UART service is not used by the collector and exists only for firmware updates. Reading/writing it is out of scope for §6's GATT discovery.
+
+### A.8 Native libraries
+
+Of the 25+ shared libraries bundled in the APK, none contains CT5-specific protocol logic — strings inspection of `libCtaApiLib.so`, `libEncryptorP.so`, and `libalgorithm_jni_1_29_0_0.so` shows generic CTA telecom-approval code, general-purpose encryption helpers, and analytics, with no `CT5_`/`CGM_` symbols. The full CT5 protocol is implemented in the Dalvik bytecode (`classes*.dex`). This validates the clean-room approach: the spec can be derived from behavior alone, without disassembling native code.
+
+### A.9 Identifiers not yet investigated
+
+The following names were observed but have not yet been mapped to behavior:
+
+```text
+ProtocolToolsHolder_CT5$BroadData       (advertisement decoder)
+ProtocolToolsHolder_CT5$Verify_CT5      (verification helper, function unknown)
+AuthInfo                                 (auth state container — likely mirrors auth_id/random/cipher tuple)
+appendFinAndOpCode                       (see §A.6)
+SensorMarketAndLifeCode                  (see §A.5)
+nativeSetParameters                      (JNI bridge for SET_PARAMETERS encoding; logic still in Java)
+```
+
+These are recorded for completeness; they may turn into concrete §9 entries when additional captures are taken.

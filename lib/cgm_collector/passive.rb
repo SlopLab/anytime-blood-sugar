@@ -585,7 +585,10 @@ module CgmCollector
         validity:             validity
       )
 
-      send_push_ack if @write_handle
+      if @write_handle
+        send_push_ack
+        send_low_power_courtesy
+      end
     end
 
     # Ack the sensor's live push so it keeps streaming. Without this, some
@@ -596,6 +599,19 @@ module CgmCollector
       frame = CT5::Protocol.build_push_ack
       @gatt.write_command(@write_handle, frame)
       @logger.emit(event: "push_ack_sent", hex: hex(frame))
+    end
+
+    # Send LOW_POWER after each push, matching the reference app's per-cycle
+    # protocol: push → push_ack → low_power → sensor disconnects. The Yuwell
+    # CT5 expects connect-per-burst rather than stay-connected; without this
+    # message the sensor times out the link after ~2 push cycles, losing the
+    # third push in each ~9-minute window. With it, the sensor cleanly drops
+    # us after each push and the reconnect loop picks up the next one
+    # without missed samples.
+    def send_low_power_courtesy
+      frame = CT5::Protocol.build_low_power_request
+      @gatt.write_command(@write_handle, frame)
+      @logger.emit(event: "low_power_sent", hex: hex(frame))
     end
 
     def hex(bytes)

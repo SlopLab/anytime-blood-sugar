@@ -9,6 +9,7 @@ require_relative "cgm_collector/gatt"
 require_relative "cgm_collector/log"
 require_relative "cgm_collector/store"
 require_relative "cgm_collector/session_state"
+require_relative "cgm_collector/sensor_registry"
 require_relative "cgm_collector/passive"
 
 module CgmCollector

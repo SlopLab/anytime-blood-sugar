@@ -55,7 +55,7 @@ OptionParser.new do |o|
   o.on("--reconnect", "passive: after the link drops (listen_ended), re-scan and re-connect indefinitely. Sleeps 5s between attempts.") { options[:reconnect] = true }
   o.on("--reconnect-delay SECONDS", Integer, "passive: seconds to sleep between reconnect attempts (default 5).") { |v| options[:reconnect_delay] = v }
   o.on("--raw-udi UDI", String, "passive: extra raw UDI string for session material seed (optional).") { |v| options[:raw_udi] = v }
-  o.on("--state PATH", String, "passive: persist sensor secrets (cipher, random_b, …) to PATH (default: alongside --log with .state.json suffix).") { |v| options[:state_path] = v }
+  o.on("--state PATH", String, "passive: override state-file path. By default the path is resolved from --sensor-code via the central registry (XDG_STATE_HOME/cgm_collector/sensors/<code>.json), falling back to a sibling of --log with .state.json suffix.") { |v| options[:state_path] = v }
   o.on("-h", "--help") { puts o; exit 0 }
 end.parse!
 
@@ -185,7 +185,19 @@ when :passive
     store.session_cipher = options[:session_cipher]
   end
 
+  # State-file path resolution, in priority order:
+  #   1. explicit --state PATH  (operator override)
+  #   2. central registry resolved from --sensor-code via SensorRegistry
+  #   3. legacy fallback: alongside --log with .state.json suffix
   state_path = options[:state_path]
+  if state_path.nil? && options[:sensor_code]
+    begin
+      state_path = CgmCollector::SensorRegistry.path_for(options[:sensor_code])
+    rescue ArgumentError => e
+      warn "registry path rejected sensor-code: #{e.message}"
+      state_path = nil
+    end
+  end
   if state_path.nil? && options[:log_path]
     state_path = options[:log_path].sub(/\.jsonl?$/, "") + ".state.json"
   end
@@ -193,7 +205,8 @@ when :passive
 
   warn "passive collector on hci#{options[:adapter]} — target #{options[:sensor_code] || options[:address] || 'any Anytime*'}"
   warn "logging to #{options[:log_path] || 'stdout'}"
-  warn "secrets state file: #{state_path || '(none — use --log or --state to enable)'}"
+  warn "secrets state file: #{state_path || '(none — supply --sensor-code, --state, or --log to enable)'}"
+  warn "  (central registry root: #{CgmCollector::SensorRegistry.base_dir})"
   warn "reconnect: #{options[:reconnect] ? "on (delay #{options[:reconnect_delay] || 5}s)" : 'off'}"
 
   reconnect_delay = options[:reconnect_delay] || 5
